@@ -1,0 +1,6 @@
+{
+  "name": "盤面スキャン",
+  "description": "ボードゲームやカードの写真・ライブ映像をリアルタイムで解析し、元の配置やイラストをそのまま活かしながらテキスト付きで綺麗に整理するアプリ",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
