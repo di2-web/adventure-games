@@ -536,3 +536,48 @@ export function boxesOverlap(
 ): boolean {
   return !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3]);
 }
+
+/**
+ * 画面共有・ビデオ通話映像から「指定された盤面エリア」だけを切り出した Canvas を返す。
+ * これにより、通話相手の顔・チャット・UIバーのノイズを完全除去し、
+ * ローカルCVもAI解析も純粋な盤面だけを対象に高速・高精度処理できる。
+ */
+let regionCanvasCache: HTMLCanvasElement | null = null;
+export function extractRegionCanvas(
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+  regionBox: [number, number, number, number] | null,
+): HTMLCanvasElement | null {
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLImageElement
+        ? source.naturalWidth
+        : source.width;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLImageElement
+        ? source.naturalHeight
+        : source.height;
+  if (!srcW || !srcH) return null;
+
+  const [ymin, xmin, ymax, xmax] = regionBox || [0, 0, 1000, 1000];
+  const sx = Math.max(0, Math.floor((xmin / 1000) * srcW));
+  const sy = Math.max(0, Math.floor((ymin / 1000) * srcH));
+  const sw = Math.max(32, Math.min(srcW - sx, Math.ceil(((xmax - xmin) / 1000) * srcW)));
+  const sh = Math.max(32, Math.min(srcH - sy, Math.ceil(((ymax - ymin) / 1000) * srcH)));
+
+  if (!regionCanvasCache) {
+    regionCanvasCache = document.createElement('canvas');
+  }
+  if (regionCanvasCache.width !== sw) regionCanvasCache.width = sw;
+  if (regionCanvasCache.height !== sh) regionCanvasCache.height = sh;
+
+  const ctx = regionCanvasCache.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
+  return regionCanvasCache;
+}
+

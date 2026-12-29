@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
   Camera,
   CameraOff,
+  Crop,
   Film,
   Monitor,
   MonitorOff,
@@ -12,6 +14,7 @@ import {
   ArrowRight,
   Image as ImageIcon,
   Layers,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -40,11 +43,66 @@ import {
   detectChangedRoi,
   detectLocalCardRemovals,
   estimateTableBackground,
+  extractRegionCanvas,
   mapRoiBoxToFullFrame,
   type BackgroundProfile,
   type CardPatchFingerprint,
   type FrameAnalysisGrid,
 } from '../utils/localVision';
+
+const SCAN_AREA_STORAGE_KEY = 'banmen_scan_area_v1';
+
+function loadSavedScanArea(): [number, number, number, number] | null {
+  try {
+    const raw = localStorage.getItem(SCAN_AREA_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 4 &&
+      parsed.every((n) => Number.isFinite(Number(n)))
+    ) {
+      const [y0, x0, y1, x1] = parsed.map((n) => Math.max(0, Math.min(1000, Number(n))));
+      if (y1 - y0 >= 40 && x1 - x0 >= 40) return [y0, x0, y1, x1];
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return null;
+}
+
+function getContainedVideoRect(videoEl: HTMLVideoElement | null) {
+  if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return null;
+  const elW = videoEl.clientWidth;
+  const elH = videoEl.clientHeight;
+  if (!elW || !elH) return null;
+
+  const videoAspect = videoEl.videoWidth / videoEl.videoHeight;
+  const elAspect = elW / elH;
+
+  let drawW = elW;
+  let drawH = elH;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (videoAspect > elAspect) {
+    drawH = elW / videoAspect;
+    offsetY = (elH - drawH) / 2;
+  } else {
+    drawW = elH * videoAspect;
+    offsetX = (elW - drawW) / 2;
+  }
+
+  return { offsetX, offsetY, drawW, drawH };
+}
+
+function projectSubBoxToParent(
+  parentBox: [number, number, number, number] | null,
+  subBox: [number, number, number, number],
+): [number, number, number, number] {
+  if (!parentBox) return subBox;
+  return mapRoiBoxToFullFrame(parentBox, subBox);
+}
 
 interface CameraLiveViewProps {
   onFrameAnalyzed: (payload: {
@@ -92,7 +150,24 @@ export function CameraLiveView({
   const [liveAnalysis, setLiveAnalysis] = useState<BoardAnalysis | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoName, setVideoName] = useState('');
+  const [scanArea, setScanArea] = useState<[number, number, number, number] | null>(() =>
+    loadSavedScanArea(),
+  );
+  const [selectingArea, setSelectingArea] = useState(false);
+  const [draftArea, setDraftArea] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
+  const [videoRect, setVideoRect] = useState<{
+    offsetX: number;
+    offsetY: number;
+    drawW: number;
+    drawH: number;
+  } | null>(null);
 
+  const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const inFlightRef = useRef(false);
@@ -117,6 +192,77 @@ export function CameraLiveView({
     pendingRemovalKeyRef.current = '';
     pendingRemovalStreakRef.current = 0;
     setLastRoiBox(null);
+  };
+
+  const syncVideoRect = useCallback(() => {
+    setVideoRect(getContainedVideoRect(videoRef.current));
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('resize', syncVideoRect);
+    return () => window.removeEventListener('resize', syncVideoRect);
+  }, [syncVideoRect]);
+
+  const updateScanArea = (next: [number, number, number, number] | null) => {
+    setScanArea(next);
+    resetCvState();
+    accumulatedItemsRef.current = [];
+    setLiveAnalysis(null);
+    setDiffSummary(next ? '指定エリアのみ監視します' : '画面全体を監視します');
+    try {
+      if (next) {
+        localStorage.setItem(SCAN_AREA_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(SCAN_AREA_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage write error
+    }
+  };
+
+  const toVideoNormalized = (clientX: number, clientY: number) => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return null;
+    const elRect = videoEl.getBoundingClientRect();
+    const contained = getContainedVideoRect(videoEl);
+    if (!contained) return null;
+    const rx = clientX - (elRect.left + contained.offsetX);
+    const ry = clientY - (elRect.top + contained.offsetY);
+    const x = Math.max(0, Math.min(1000, (rx / contained.drawW) * 1000));
+    const y = Math.max(0, Math.min(1000, (ry / contained.drawH) * 1000));
+    return { x, y };
+  };
+
+  const handleAreaPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!selectingArea) return;
+    const pt = toVideoNormalized(e.clientX, e.clientY);
+    if (!pt) return;
+    syncVideoRect();
+    setDraftArea({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleAreaPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!selectingArea || !draftArea) return;
+    const pt = toVideoNormalized(e.clientX, e.clientY);
+    if (!pt) return;
+    setDraftArea((prev) => (prev ? { ...prev, x1: pt.x, y1: pt.y } : null));
+  };
+
+  const handleAreaPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!selectingArea || !draftArea) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const xmin = Math.round(Math.min(draftArea.x0, draftArea.x1));
+    const xmax = Math.round(Math.max(draftArea.x0, draftArea.x1));
+    const ymin = Math.round(Math.min(draftArea.y0, draftArea.y1));
+    const ymax = Math.round(Math.max(draftArea.y0, draftArea.y1));
+    setDraftArea(null);
+    if (xmax - xmin >= 50 && ymax - ymin >= 50) {
+      setSelectingArea(false);
+      updateScanArea([ymin, xmin, ymax, xmax]);
+    }
   };
 
   const stopStream = useCallback(() => {
@@ -290,8 +436,12 @@ export function CameraLiveView({
       const videoEl = videoRef.current;
       if (!videoEl || videoEl.readyState < 2 || inFlightRef.current) return;
 
+      // ビデオ通話画面など周囲のノイズ(参加者の顔・チャット等)を完全に切り除いた盤面Canvasだけを使う
+      const regionCanvas = extractRegionCanvas(videoEl, scanArea);
+      if (!regionCanvas) return;
+
       const localStart = performance.now();
-      const currGrid = computeFrameGrid(videoEl);
+      const currGrid = computeFrameGrid(regionCanvas);
       if (!currGrid) return;
 
       const prevItems = accumulatedItemsRef.current;
@@ -360,7 +510,7 @@ export function CameraLiveView({
               setCounters((c) => ({ ...c, localRemoved: c.localRemoved + 1 }));
               setStatusLabel(`ローカル判定で削除反映 (${localMs}ms・AI不要)`);
 
-              const frameDataUrl = resizeImageToDataUrl(videoEl, 1440, 0.84);
+              const frameDataUrl = resizeImageToDataUrl(regionCanvas, 1440, 0.84);
               commitBoardUpdate(
                 nextItems,
                 frameDataUrl,
@@ -394,7 +544,7 @@ export function CameraLiveView({
           setStatusLabel('変化領域のみ高速解析中...');
 
           try {
-            const roiDataUrl = cropRoiToDataUrl(videoEl, roi.roiBox, 768, 0.78);
+            const roiDataUrl = cropRoiToDataUrl(regionCanvas, roi.roiBox, 768, 0.78);
             const res = await fetch('/api/analyze', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -420,7 +570,7 @@ export function CameraLiveView({
               ? prevItems
               : prevItems.filter((item) => !boxesOverlap(item.box_2d, roi.roiBox!));
 
-            const frameDataUrl = resizeImageToDataUrl(videoEl, 1440, 0.84);
+            const frameDataUrl = resizeImageToDataUrl(regionCanvas, 1440, 0.84);
             const loadedFrame = await loadImage(frameDataUrl);
             const roiCropped = roiExpanded.map((item) => ({
               ...item,
@@ -480,8 +630,8 @@ export function CameraLiveView({
       setStatusLabel(prevItems.length === 0 ? '初回全体スキャン中...' : '盤面が大きく変化：全体再解析中...');
 
       try {
-        const frameDataUrl = resizeImageToDataUrl(videoEl, 1440, 0.85);
-        const apiDataUrl = resizeImageToDataUrl(videoEl, 960, 0.68);
+        const frameDataUrl = resizeImageToDataUrl(regionCanvas, 1440, 0.85);
+        const apiDataUrl = resizeImageToDataUrl(regionCanvas, 960, 0.68);
 
         const res = await fetch('/api/analyze', {
           method: 'POST',
@@ -544,7 +694,7 @@ export function CameraLiveView({
         setAnalyzing(false);
       }
     },
-    [changeOnly, commitBoardUpdate, hybridMode, mergeMode],
+    [changeOnly, commitBoardUpdate, hybridMode, mergeMode, scanArea],
   );
 
   // Fast 650ms local CV polling loop (0 network cost when nothing changed!)
@@ -743,6 +893,40 @@ export function CameraLiveView({
 
             <button
               type="button"
+              onClick={() => {
+                syncVideoRect();
+                setSelectingArea((v) => !v);
+              }}
+              disabled={!isSourceReady}
+              className={`inline-flex items-center gap-1 px-2.5 py-2 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                selectingArea
+                  ? 'bg-[#1E5245] border-[#1E5245] text-white'
+                  : scanArea
+                    ? 'bg-[#EBF3F0] border-[#1E5245] text-[#1E5245]'
+                    : 'bg-white border-[#D8D4CA] text-[#625F58] hover:text-[#1A1918]'
+              }`}
+            >
+              <Crop className="w-3.5 h-3.5" />
+              {selectingArea
+                ? 'ドラッグで範囲選択中'
+                : scanArea
+                  ? '盤面エリアを変更'
+                  : '盤面エリアを指定'}
+            </button>
+
+            {scanArea && !selectingArea && (
+              <button
+                type="button"
+                onClick={() => updateScanArea(null)}
+                className="inline-flex items-center gap-1 px-2 py-2 text-[12px] text-[#625F58] hover:text-[#9A3F32] transition-colors whitespace-nowrap"
+              >
+                <X className="w-3.5 h-3.5" />
+                全体に戻す
+              </button>
+            )}
+
+            <button
+              type="button"
               onClick={() => setHybridMode((v) => !v)}
               className={`inline-flex items-center gap-1 px-2.5 py-2 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
                 hybridMode
@@ -780,6 +964,12 @@ export function CameraLiveView({
             </button>
           </div>
 
+          {selectingArea && (
+            <p className="text-[12.5px] text-[#1E5245] bg-[#EBF3F0] border border-[#BFD7CE] rounded-md px-3.5 py-2">
+              映像上の<strong>盤面が写っている範囲</strong>をドラッグで囲んでください。通話相手の顔やチャット欄・UIバーを除外すると、誤検知ゼロで解析速度と精度が大きく向上します。
+            </p>
+          )}
+
           {cameraError && (
             <p className="text-[13px] text-[#9A3F32] bg-[#F7ECEA] border border-[#E5C5BF] rounded-md px-3.5 py-2.5">
               {cameraError}
@@ -791,40 +981,94 @@ export function CameraLiveView({
             </p>
           )}
 
-          {/* Video Viewport with Live Bounding Boxes + Active ROI Box */}
-          <div className="relative bg-[#1A1918] rounded-xl overflow-hidden min-h-[360px] flex items-center justify-center">
+          {/* Video Viewport with Board Crop Scrim + Live Bounding Boxes + Active ROI Box */}
+          <div
+            ref={stageRef}
+            onPointerDown={handleAreaPointerDown}
+            onPointerMove={handleAreaPointerMove}
+            onPointerUp={handleAreaPointerUp}
+            className={`relative bg-[#1A1918] rounded-xl overflow-hidden min-h-[360px] flex items-center justify-center select-none ${
+              selectingArea ? 'cursor-crosshair' : ''
+            }`}
+          >
             <video
               ref={videoRef}
               src={sourceMode === 'video' ? videoUrl || undefined : undefined}
-              controls={sourceMode === 'video' && Boolean(videoUrl)}
+              controls={sourceMode === 'video' && Boolean(videoUrl) && !selectingArea}
               playsInline
               muted={sourceMode !== 'video'}
+              onLoadedMetadata={syncVideoRect}
+              onPlay={syncVideoRect}
               className={`w-full max-h-[65vh] object-contain ${
                 !isSourceReady ? 'hidden' : 'block'
               }`}
             />
 
-            {/* Live Overlay Boxes */}
-            {isSourceReady && (
-              <div className="absolute inset-0 pointer-events-none">
-                {lastRoiBox && (
+            {/* Accurate overlay mapped strictly to the rendered video rectangle */}
+            {isSourceReady && videoRect && (
+              <div
+                style={{
+                  left: `${videoRect.offsetX}px`,
+                  top: `${videoRect.offsetY}px`,
+                  width: `${videoRect.drawW}px`,
+                  height: `${videoRect.drawH}px`,
+                }}
+                className="absolute pointer-events-none overflow-hidden"
+              >
+                {/* Selected Board Area Scrim (dims Zoom/Discord UI & faces outside!) */}
+                {scanArea && !draftArea && (
                   <div
                     style={{
-                      top: `${lastRoiBox[0] / 10}%`,
-                      left: `${lastRoiBox[1] / 10}%`,
-                      width: `${(lastRoiBox[3] - lastRoiBox[1]) / 10}%`,
-                      height: `${(lastRoiBox[2] - lastRoiBox[0]) / 10}%`,
+                      top: `${scanArea[0] / 10}%`,
+                      left: `${scanArea[1] / 10}%`,
+                      width: `${(scanArea[3] - scanArea[1]) / 10}%`,
+                      height: `${(scanArea[2] - scanArea[0]) / 10}%`,
+                      boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.56)',
                     }}
-                    className="absolute border-2 border-dashed border-[#F5C542] bg-[#F5C542]/10 rounded"
+                    className="absolute border-2 border-[#68D391] rounded-sm"
                   >
-                    <span className="absolute -bottom-5 right-0 px-1.5 py-0.5 text-[10px] font-medium bg-[#1A1918]/85 text-[#F5C542] rounded-sm whitespace-nowrap leading-none">
-                      検出した変化領域 (ROI)
+                    <span className="absolute -top-5 left-0 px-1.5 py-0.5 text-[10px] font-medium bg-[#1E5245] text-white rounded-sm whitespace-nowrap leading-none">
+                      監視エリア（ここだけ解析）
                     </span>
                   </div>
                 )}
 
+                {/* Draft area while dragging */}
+                {draftArea && (
+                  <div
+                    style={{
+                      top: `${Math.min(draftArea.y0, draftArea.y1) / 10}%`,
+                      left: `${Math.min(draftArea.x0, draftArea.x1) / 10}%`,
+                      width: `${Math.abs(draftArea.x1 - draftArea.x0) / 10}%`,
+                      height: `${Math.abs(draftArea.y1 - draftArea.y0) / 10}%`,
+                      boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.56)',
+                    }}
+                    className="absolute border-2 border-dashed border-white rounded-sm"
+                  />
+                )}
+
+                {lastRoiBox && (() => {
+                  const fullRoi = projectSubBoxToParent(scanArea, lastRoiBox);
+                  return (
+                    <div
+                      style={{
+                        top: `${fullRoi[0] / 10}%`,
+                        left: `${fullRoi[1] / 10}%`,
+                        width: `${(fullRoi[3] - fullRoi[1]) / 10}%`,
+                        height: `${(fullRoi[2] - fullRoi[0]) / 10}%`,
+                      }}
+                      className="absolute border-2 border-dashed border-[#F5C542] bg-[#F5C542]/10 rounded"
+                    >
+                      <span className="absolute -bottom-5 right-0 px-1.5 py-0.5 text-[10px] font-medium bg-[#1A1918]/85 text-[#F5C542] rounded-sm whitespace-nowrap leading-none">
+                        検出した変化領域 (ROI)
+                      </span>
+                    </div>
+                  );
+                })()}
+
                 {liveAnalysis?.items.map((item) => {
-                  const [ymin, xmin, ymax, xmax] = item.box_2d;
+                  const fullBox = projectSubBoxToParent(scanArea, item.box_2d);
+                  const [ymin, xmin, ymax, xmax] = fullBox;
                   const meta = CATEGORY_META[item.category];
                   return (
                     <div
